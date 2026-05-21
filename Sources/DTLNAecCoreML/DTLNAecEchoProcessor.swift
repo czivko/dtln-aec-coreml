@@ -535,42 +535,56 @@ public final class DTLNAecEchoProcessor {
     var outputSamples: [Float] = []
     outputSamples.reserveCapacity(expectedFrames * Self.blockShift)
 
-    // Process in blockShift (128 sample) chunks - Python style
+    // Process in blockShift (128 sample) chunks - Python style.
+    //
+    // `processFrame` runs two CoreML `MLModel.prediction(from:)` calls per
+    // iteration, each returning autoreleased `MLFeatureProvider` /
+    // `MLMultiArray` outputs (Identity, Identity_1, etc.). On a long
+    // recording (e.g. ~125 frames/sec × thousands of seconds) those
+    // autoreleased ObjC objects pile up in the thread's pool until the
+    // entire AEC pass returns, because no run loop drains it from a
+    // background `Task`/dispatch queue. The buildup of pending
+    // MLMultiArray-backed IOSurfaces/MTLBuffers can starve CoreML's
+    // output-port binder of Metal resources and crash with
+    // `MLE5BindEmptyMemoryObjectToPort`. Wrapping the per-frame body in
+    // an autoreleasepool forces a per-frame drain.
     while pendingMicRing.count >= Self.blockShift
       && pendingLoopbackRing.count >= Self.blockShift
     {
-      let frameStart = Date()
+      autoreleasepool {
+        let frameStart = Date()
 
-      // Python-style sliding window: shift left and add new samples at end.
-      // micBuffer and loopbackBuffer are always exactly blockLen (512) samples.
-      // Read directly into the preallocated prefixReadBuffer to avoid the
-      // [Float] allocation that RingBuffer.prefix(_:) makes per call.
-      pendingMicRing.copyPrefix(into: &prefixReadBuffer, count: Self.blockShift)
-      let newMicPeak = shiftAndAppend(buffer: &micBuffer, newSamples: prefixReadBuffer)
-      pendingLoopbackRing.copyPrefix(into: &prefixReadBuffer, count: Self.blockShift)
-      let newLpbPeak = shiftAndAppend(buffer: &loopbackBuffer, newSamples: prefixReadBuffer)
-      // Rolling peak estimate for the 512-sample window: take the new 128
-      // samples' peak and decay the previous estimate (0.75 ≈ 19ms half-life
-      // at 8ms/frame), avoiding a full vDSP_maxmgv scan per frame. This
-      // feeds LinkedGainController's own 1ms-attack/100ms-release envelope —
-      // the two stages are intentionally layered (cheap rolling peak +
-      // perceptual envelope), not redundant.
-      micBufferPeak = max(micBufferPeak * 0.75, newMicPeak)
-      loopbackBufferPeak = max(loopbackBufferPeak * 0.75, newLpbPeak)
+        // Python-style sliding window: shift left and add new samples at end.
+        // micBuffer and loopbackBuffer are always exactly blockLen (512) samples.
+        // Read directly into the preallocated prefixReadBuffer to avoid the
+        // [Float] allocation that RingBuffer.prefix(_:) makes per call.
+        pendingMicRing.copyPrefix(into: &prefixReadBuffer, count: Self.blockShift)
+        let newMicPeak = shiftAndAppend(buffer: &micBuffer, newSamples: prefixReadBuffer)
+        pendingLoopbackRing.copyPrefix(into: &prefixReadBuffer, count: Self.blockShift)
+        let newLpbPeak = shiftAndAppend(buffer: &loopbackBuffer, newSamples: prefixReadBuffer)
+        // Rolling peak estimate for the 512-sample window: take the new 128
+        // samples' peak and decay the previous estimate (0.75 ≈ 19ms half-life
+        // at 8ms/frame), avoiding a full vDSP_maxmgv scan per frame. This
+        // feeds LinkedGainController's own 1ms-attack/100ms-release envelope —
+        // the two stages are intentionally layered (cheap rolling peak +
+        // perceptual envelope), not redundant.
+        micBufferPeak = max(micBufferPeak * 0.75, newMicPeak)
+        loopbackBufferPeak = max(loopbackBufferPeak * 0.75, newLpbPeak)
 
-      pendingMicRing.removeFirst(Self.blockShift)
-      pendingLoopbackRing.removeFirst(Self.blockShift)
+        pendingMicRing.removeFirst(Self.blockShift)
+        pendingLoopbackRing.removeFirst(Self.blockShift)
 
-      // Process the current 512-sample window
-      if let processed = processFrame(mic: micBuffer, loopback: loopbackBuffer) {
-        overlapAddAppend(processed, to: &outputSamples)
-      } else {
-        overlapAddAppend(micBuffer, to: &outputSamples)
-      }
+        // Process the current 512-sample window
+        if let processed = processFrame(mic: micBuffer, loopback: loopbackBuffer) {
+          overlapAddAppend(processed, to: &outputSamples)
+        } else {
+          overlapAddAppend(micBuffer, to: &outputSamples)
+        }
 
-      if config.enablePerformanceTracking {
-        framesProcessed += 1
-        totalProcessingTimeMs += Date().timeIntervalSince(frameStart) * 1000
+        if config.enablePerformanceTracking {
+          framesProcessed += 1
+          totalProcessingTimeMs += Date().timeIntervalSince(frameStart) * 1000
+        }
       }
     }
 
